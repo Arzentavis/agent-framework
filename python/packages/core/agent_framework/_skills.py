@@ -106,6 +106,7 @@ from ._mcp import (
     _DEFAULT_MCP_DISCOVERY_MAX_ITEMS,  # pyright: ignore[reportPrivateUsage]
     _as_mcp_connection,  # pyright: ignore[reportPrivateUsage]
     _log_mcp_exception,  # pyright: ignore[reportPrivateUsage]
+    _mcp_skills_runtime_scope,  # pyright: ignore[reportPrivateUsage]
     _MCPConnection,  # pyright: ignore[reportPrivateUsage]
 )
 from ._middleware import FunctionInvocationContext
@@ -2795,7 +2796,8 @@ class SkillsProvider(ContextProvider):
         """
 
         async def _load(ctx: FunctionInvocationContext, skill_name: str) -> str:
-            return await self._load_skill(skills, skill_name, context=ctx)
+            with _mcp_skills_runtime_scope(ctx.kwargs):
+                return await self._load_skill(skills, skill_name, context=ctx)
 
         # The runtime kwargs these handlers forward come from the host's
         # ``agent.run(function_invocation_kwargs=...)``, never from the model. Two
@@ -2824,20 +2826,22 @@ class SkillsProvider(ContextProvider):
             skill_name: str,
             resource_name: str,
         ) -> Any:
-            return await self._read_skill_resource(
-                skills,
-                skill_name,
-                resource_name,
-                runtime_kwargs=ctx.kwargs,
-                context=ctx,
-            )
+            with _mcp_skills_runtime_scope(ctx.kwargs):
+                return await self._read_skill_resource(
+                    skills,
+                    skill_name,
+                    resource_name,
+                    runtime_kwargs=ctx.kwargs,
+                    context=ctx,
+                )
 
         async def _list_directory(
             ctx: FunctionInvocationContext,
             skill_name: str,
             directory_path: str | None = None,
         ) -> str:
-            return await self._list_skill_directory(skills, skill_name, directory_path, context=ctx)
+            with _mcp_skills_runtime_scope(ctx.kwargs):
+                return await self._list_skill_directory(skills, skill_name, directory_path, context=ctx)
 
         async def _run_script(
             ctx: FunctionInvocationContext,
