@@ -279,8 +279,14 @@ class ShellSession:
         finally:
             self._close_generation += 1
 
-    async def _close_process(self) -> None:
-        """Stop the process without invalidating commands queued for recovery."""
+    async def _close_process(self, *, force: bool = False) -> None:
+        """Stop the process without invalidating commands queued for recovery.
+
+        Keyword Args:
+            force: Kill the process tree immediately instead of first asking the
+                shell to exit. Use it when the shell is known to be busy and would
+                never read the ``exit`` line.
+        """
         async with self._lifecycle_lock:
             proc = self._proc
             self._proc = None
@@ -288,6 +294,9 @@ class ShellSession:
                 await self._cancel_readers()
                 return
             try:
+                if force:
+                    await kill_process_tree(proc, grace=_SHUTDOWN_GRACE)
+                    return
                 if proc.stdin is not None and not proc.stdin.is_closing():
                     try:
                         proc.stdin.write(b"exit\n")
@@ -461,18 +470,25 @@ class ShellSession:
                 exit_code = await asyncio.wait_for(_wait_for_sentinel(), timeout=timeout)
             except TimeoutError:
                 timed_out = True
-                await self._interrupt_current_command()
-                try:
-                    exit_code = await asyncio.wait_for(_wait_for_sentinel(), timeout=_SHUTDOWN_GRACE)
-                except (TimeoutError, RuntimeError, _SentinelOverflow):
-                    await self._close_process()
+                if self._breaks_into_debugger():
+                    await self._close_process(force=True)
                     exit_code = 124
-                if sys.platform == "win32":
-                    await self._close_process()
+                else:
+                    await self._interrupt_current_command()
+                    try:
+                        exit_code = await asyncio.wait_for(_wait_for_sentinel(), timeout=_SHUTDOWN_GRACE)
+                    except (TimeoutError, RuntimeError, _SentinelOverflow):
+                        await self._close_process()
+                        exit_code = 124
+                    if sys.platform == "win32":
+                        await self._close_process()
             except _SentinelOverflow:
                 overflow = True
-                await self._interrupt_current_command()
-                await self._close_process()
+                if self._breaks_into_debugger():
+                    await self._close_process(force=True)
+                else:
+                    await self._interrupt_current_command()
+                    await self._close_process()
                 exit_code = -1
 
             if drain_stderr:
@@ -645,6 +661,17 @@ class ShellSession:
         except Exception as exc:
             self._reader_error = exc
             self._stdout_event.set()
+
+    def _breaks_into_debugger(self) -> bool:
+        """Return whether interrupting the running command would open PowerShell's debugger.
+
+        On Windows the interrupt is ``CTRL_BREAK_EVENT``, which PowerShell treats as a
+        request to break into its debugger rather than to stop the command. The debugger
+        writes its banner and the current position into stdout, which would then be
+        returned as the command's output, and no completion sentinel ever follows, so
+        waiting for one only delays the forced shutdown that Windows needs anyway.
+        """
+        return sys.platform == "win32" and self._is_pwsh
 
     async def _interrupt_current_command(self) -> None:
         if self._proc is None or self._proc.returncode is not None:

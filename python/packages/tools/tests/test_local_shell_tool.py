@@ -1214,6 +1214,64 @@ async def test_windows_timeout_sentinel_does_not_reuse_exiting_process() -> None
         assert session._proc is not original_process
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX subprocess simulates the PowerShell timeout path")
+async def test_debugger_breaking_shell_is_killed_on_timeout_without_interrupt() -> None:
+    from agent_framework_tools.shell import _session
+    from agent_framework_tools.shell._session import ShellSession
+
+    class DebuggerBreakingShell(ShellSession):
+        # Stands in for PowerShell on Windows, where the interrupt opens the
+        # debugger instead of stopping the command.
+        def _breaks_into_debugger(self) -> bool:
+            return True
+
+        async def _interrupt_current_command(self) -> None:
+            raise AssertionError("the interrupt would break into the debugger")
+
+    async with DebuggerBreakingShell(["/bin/sh"]) as session:
+        original_process = session._proc
+        assert original_process is not None
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        result = await session.run("printf before; sleep 30", timeout=0.5)
+        elapsed = loop.time() - started
+
+        assert result.timed_out
+        assert result.exit_code == 124
+        assert result.stdout == "before"
+        # Without the immediate kill this waits out the sentinel grace and the
+        # exit grace, each _SHUTDOWN_GRACE long.
+        assert elapsed < 0.5 + _session._SHUTDOWN_GRACE
+        assert original_process.returncode is not None
+
+        followup = await session.run("printf recovered", timeout=5)
+        assert followup.stdout == "recovered"
+        assert followup.exit_code == 0
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="PowerShell CTRL_BREAK_EVENT handling")
+async def test_persistent_powershell_timeout_does_not_return_debugger_output() -> None:
+    from agent_framework_tools.shell import _session
+
+    async with LocalShellTool(
+        mode="persistent", timeout=2, approval_mode="never_require", acknowledge_unsafe=True
+    ) as tool:
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        result = await tool.run("while ($true) { Write-Output tick; Start-Sleep -Milliseconds 100 }")
+        elapsed = loop.time() - started
+
+        assert result.timed_out
+        assert result.exit_code == 124
+        assert "tick" in result.stdout
+        assert "debug mode" not in result.stdout
+        assert elapsed < 2 + _session._SHUTDOWN_GRACE
+
+        followup = await tool.run("Write-Output healthy")
+        assert followup.stdout.strip() == "healthy"
+        assert followup.exit_code == 0
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX graceful interrupt contract")
 async def test_posix_graceful_timeout_preserves_shell_state() -> None:
     from agent_framework_tools.shell._session import ShellSession
